@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gomooth/pkg/framework/retry"
+	"github.com/gomooth/framework/retry"
 	"github.com/gomooth/mq/logutil"
 	"github.com/gomooth/mq/types"
 	"github.com/stretchr/testify/assert"

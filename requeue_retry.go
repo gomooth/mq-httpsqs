@@ -5,7 +5,7 @@ import (
 	"time"
 
 	"github.com/gomooth/httpsqs"
-	"github.com/gomooth/pkg/framework/retry"
+	"github.com/gomooth/framework/retry"
 	"github.com/gomooth/mq/attempt_tracker"
 	mqretry "github.com/gomooth/mq/retry"
 	"github.com/gomooth/mq/logutil"

@@ -8,8 +8,8 @@ import (
 
 	httpsqsdirect "github.com/gomooth/httpsqs"
 
-	"github.com/gomooth/pkg/framework/telemetry"
-	"github.com/gomooth/pkg/framework/xcode"
+	"github.com/gomooth/framework/telemetry"
+	"github.com/gomooth/framework/xcode"
 	"github.com/gomooth/mq/metrics"
 	"github.com/gomooth/mq/traceutil"
 	"github.com/gomooth/mq/types"
