@@ -75,8 +75,6 @@ func newConsumerEngine(cfg *consumerConfig) *consumerEngine {
 		logger = slog.Default()
 	}
 
-	m := metrics.NewConsumerMetrics("httpsqs")
-
 	// 创建失败处理器包装器
 	var failedFn types.FailedHandlerFunc
 	if cfg.failedHandler != nil {
@@ -89,7 +87,6 @@ func newConsumerEngine(cfg *consumerConfig) *consumerEngine {
 	eng := &consumerEngine{
 		Base: engine.Base{
 			Logger:       logger,
-			Metrics:      m,
 			PanicHandler: cfg.panicHandler,
 		},
 		opt:           cfg,
@@ -193,7 +190,8 @@ func (e *consumerEngine) createRegistration(queueName string, handler types.IHan
 	}
 
 	intLogger := logutil.NewSlogLogger(e.Logger)
-	m := e.Metrics.(*metrics.ConsumerMetrics)
+	// per-registration 指标实例（topic 维度）；httpsqs 无 group 概念，group 恒传空串
+	m := metrics.NewConsumerMetrics("httpsqs", "")
 
 	// 创建重试策略
 	var strategy retryStrategy
