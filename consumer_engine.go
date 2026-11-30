@@ -7,10 +7,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gomooth/httpsqs"
 	"github.com/gomooth/framework/retry"
 	"github.com/gomooth/framework/telemetry"
 	"github.com/gomooth/framework/xcode"
+	"github.com/gomooth/httpsqs"
 	"github.com/gomooth/mq/consume"
 	"github.com/gomooth/mq/engine"
 	"github.com/gomooth/mq/logutil"

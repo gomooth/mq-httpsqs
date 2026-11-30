@@ -3,13 +3,13 @@ package httpsqs
 import (
 	"context"
 	"errors"
-	"reflect"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/gomooth/httpsqs"
 	"github.com/gomooth/framework/retry"
+	"github.com/gomooth/httpsqs"
+	"github.com/gomooth/mq/metrics"
 	"github.com/gomooth/mq/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -369,11 +369,9 @@ func TestConsumer_PerRegistrationMetrics(t *testing.T) {
 		).(*consumerEngine)
 		require.Len(t, eng.registrations, 2)
 
-		first := registrationMetricsPtr(t, eng.registrations[0].strategy)
-		second := registrationMetricsPtr(t, eng.registrations[1].strategy)
-		require.NotZero(t, first, "每个注册应持有非 nil 的 ConsumerMetrics 实例")
-		require.NotZero(t, second, "每个注册应持有非 nil 的 ConsumerMetrics 实例")
-		assert.NotEqual(t, first, second, "两个注册应持有各自独立的 ConsumerMetrics 实例")
+		first := registrationMetrics(t, eng.registrations[0].strategy)
+		second := registrationMetrics(t, eng.registrations[1].strategy)
+		assert.NotSame(t, first, second, "两个注册应持有各自独立的 ConsumerMetrics 实例")
 	})
 
 	t.Run("requeue mode", func(t *testing.T) {
@@ -385,27 +383,18 @@ func TestConsumer_PerRegistrationMetrics(t *testing.T) {
 		).(*consumerEngine)
 		require.Len(t, eng.registrations, 2)
 
-		first := registrationMetricsPtr(t, eng.registrations[0].strategy)
-		second := registrationMetricsPtr(t, eng.registrations[1].strategy)
-		require.NotZero(t, first, "每个注册应持有非 nil 的 ConsumerMetrics 实例")
-		require.NotZero(t, second, "每个注册应持有非 nil 的 ConsumerMetrics 实例")
-		assert.NotEqual(t, first, second, "两个注册应持有各自独立的 ConsumerMetrics 实例")
+		first := registrationMetrics(t, eng.registrations[0].strategy)
+		second := registrationMetrics(t, eng.registrations[1].strategy)
+		assert.NotSame(t, first, second, "两个注册应持有各自独立的 ConsumerMetrics 实例")
 	})
 }
 
-// registrationMetricsPtr 白盒读取注册策略内部持有的 ConsumerMetrics 实例指针。
-// 内核策略（mq/retry）的 cfg 未导出，无法直接取到 Metrics 实例，
-// 这里仅用 reflect 比对实例同一性（per-registration 接线的核心断言）。
-func registrationMetricsPtr(t *testing.T, s retryStrategy) uintptr {
+// registrationMetrics 经策略导出访问器取注册持有的 ConsumerMetrics 实例
+// （per-registration 接线的核心断言——实例同一性）。
+func registrationMetrics(t *testing.T, s retryStrategy) *metrics.ConsumerMetrics {
 	t.Helper()
 
-	inner := reflect.ValueOf(s).Elem().FieldByName("inner")
-	require.True(t, inner.IsValid() && inner.Kind() == reflect.Ptr && !inner.IsNil(),
-		"策略包装应持有内核策略 inner")
-	cfg := inner.Elem().FieldByName("cfg")
-	require.True(t, cfg.IsValid(), "内核策略应持有 cfg 字段")
-	m := cfg.FieldByName("Metrics")
-	require.True(t, m.IsValid() && m.Kind() == reflect.Ptr,
-		"cfg.Metrics 应为 *metrics.ConsumerMetrics")
-	return m.Pointer()
+	m := s.Metrics()
+	require.NotNil(t, m, "策略应持有非 nil 的 ConsumerMetrics 实例")
+	return m
 }

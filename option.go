@@ -4,8 +4,8 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/gomooth/httpsqs"
 	"github.com/gomooth/framework/retry"
+	"github.com/gomooth/httpsqs"
 	"github.com/gomooth/mq/types"
 )
 

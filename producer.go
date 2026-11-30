@@ -107,9 +107,9 @@ func (p *producer) publish(ctx context.Context, queue string, message []byte) er
 	injectedMsg := traceutil.InjectTraceContext(ctx, string(message))
 
 	if _, err := p.client.Put(ctx, queue, injectedMsg); err != nil {
-		p.m.OnError()
+		p.m.OnError(queue)
 		return xerror.WrapWithXCode(err, xcode.ErrMQPublish)
 	}
-	p.m.OnProduce(1)
+	p.m.OnProduce(queue, 1)
 	return nil
 }
