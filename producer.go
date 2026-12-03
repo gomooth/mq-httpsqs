@@ -9,7 +9,7 @@ import (
 	httpsqsdirect "github.com/gomooth/httpsqs"
 
 	"github.com/gomooth/framework/telemetry"
-	"github.com/gomooth/framework/xcode"
+	"github.com/gomooth/mq"
 	"github.com/gomooth/mq/metrics"
 	"github.com/gomooth/mq/traceutil"
 	"github.com/gomooth/mq/types"
@@ -90,7 +90,7 @@ func (p *producer) ProduceBatch(ctx context.Context, queue string, messages [][]
 
 func (p *producer) publish(ctx context.Context, queue string, message []byte) error {
 	if err := ctx.Err(); err != nil {
-		return xerror.WrapWithXCode(err, xcode.ErrMQPublish)
+		return xerror.WrapWithXCode(err, mq.ErrMQPublish)
 	}
 
 	tracer := telemetry.Tracer("mq.httpsqs.producer")
@@ -108,7 +108,7 @@ func (p *producer) publish(ctx context.Context, queue string, message []byte) er
 
 	if _, err := p.client.Put(ctx, queue, injectedMsg); err != nil {
 		p.m.OnError(queue)
-		return xerror.WrapWithXCode(err, xcode.ErrMQPublish)
+		return xerror.WrapWithXCode(err, mq.ErrMQPublish)
 	}
 	p.m.OnProduce(queue, 1)
 	return nil
