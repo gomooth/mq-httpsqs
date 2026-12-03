@@ -64,10 +64,7 @@ func (s *syncRetryStrategy) SetTimeout(d time.Duration) {
 
 func (s *syncRetryStrategy) OnMessage(ctx context.Context, queue string, data []byte) error {
 	msg := types.NewHttpsqSMessage(queue, data, 0)
-	err := s.inner.OnMessage(ctx, msg, s.handler.Handle)
-	// 兼容旧行为：上下文取消时返回错误，耗尽时返回 nil
-	if err != nil && ctx.Err() != nil {
-		return err
-	}
-	return nil
+	// 透传内核判定：nil = 消费完成（成功或耗尽且已安置），
+	// 非 nil = 未完成（上下文取消或安置失败），调用方据此决定消息去向
+	return s.inner.OnMessage(ctx, msg, s.handler.Handle)
 }

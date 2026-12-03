@@ -5,10 +5,10 @@ go 1.27.0
 toolchain go1.27.4
 
 require (
-	github.com/gomooth/framework v0.3.0
+	github.com/gomooth/framework v0.5.0
 	github.com/gomooth/httpsqs v0.2.0
-	github.com/gomooth/mq v0.5.0
-	github.com/gomooth/xerror v0.1.0
+	github.com/gomooth/mq v0.7.0
+	github.com/gomooth/xerror v0.2.0
 	github.com/stretchr/testify v1.12.1
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/sdk/metric v1.47.0

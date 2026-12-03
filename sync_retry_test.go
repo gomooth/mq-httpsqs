@@ -121,3 +121,37 @@ func (f httpsqsDeadLetterFunc) OnDeadLetter(ctx context.Context, msg types.Messa
 func nilLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
+
+// httpsqsDeadFailHandler 恒失败 + 死信安置恒失败（透传契约测试注入）
+type httpsqsDeadFailHandler struct {
+	settleCalls atomic.Int32
+}
+
+func (h *httpsqsDeadFailHandler) Handle(_ context.Context, _ types.Message) error {
+	return errors.New("always fail")
+}
+
+func (h *httpsqsDeadFailHandler) OnDeadLetter(_ context.Context, _ types.Message, _ error) error {
+	h.settleCalls.Add(1)
+	return errors.New("failedstore down")
+}
+
+// TestSyncRetryStrategy_DeadLetterFailurePassthrough 包装层必须透传内核
+// 判定：死信安置失败时 OnMessage 返回安置错误（消费未完成）
+func TestSyncRetryStrategy_DeadLetterFailurePassthrough(t *testing.T) {
+	handler := &httpsqsDeadFailHandler{}
+
+	strategy := newSyncRetryStrategy(
+		handler,
+		0, // 不重试：首次失败即耗尽
+		&retry.FixedDelay{Wait: time.Millisecond},
+		logutil.NewSlogLogger(nilLogger()),
+		nil,
+	)
+	strategy.SetDeadLetterHandler(handler)
+
+	err := strategy.OnMessage(context.Background(), "test", []byte("hello"))
+	assert.Error(t, err, "包装层必须透传安置失败错误")
+	assert.Contains(t, err.Error(), "failedstore down")
+	assert.True(t, handler.settleCalls.Load() >= 1)
+}
