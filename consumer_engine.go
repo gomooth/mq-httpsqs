@@ -251,12 +251,11 @@ func (e *consumerEngine) Start(ctx context.Context) error {
 		return xerror.NewXCode(mq.ErrMQConsume, "no consumers registered")
 	}
 
-	// 启动消费循环
+	// 启动消费循环（自愈：handler panic 经消息级 recover 上抛后由
+	// SafeGoRestart 退避重启，队列不再静默停摆；WG 计账内聚于内核）
 	for _, reg := range regs {
 		r := reg
-		e.WG.Add(1)
-		e.SafeGo(fmt.Sprintf("consume-%s", r.queueName), func() {
-			defer e.WG.Done()
+		e.SafeGoRestart(engineCtx, fmt.Sprintf("consume-%s", r.queueName), func() {
 			e.consumeLoop(engineCtx, r)
 		}, e.opt.panicHandler)
 	}

@@ -398,3 +398,41 @@ func registrationMetrics(t *testing.T, s retryStrategy) *metrics.ConsumerMetrics
 	require.NotNil(t, m, "策略应持有非 nil 的 ConsumerMetrics 实例")
 	return m
 }
+
+func TestConsumerHandlerPanicLoopRecovers(t *testing.T) {
+	var calls atomic.Int32
+	client := &mockGetClient{results: []mockGetResult{
+		{data: "msg1", pos: 1},
+		{data: "msg2", pos: 2},
+	}}
+
+	consumer := NewConsumer(WithHTTPSQSClient(client),
+		WithConsumer("panic-queue", types.FuncHandler(func(context.Context, types.Message) error {
+			if calls.Add(1) == 1 {
+				panic("handler panic")
+			}
+			return nil
+		})),
+		WithEmptyQueueSleep(50*time.Millisecond),
+		WithMaxRetry(0),
+	)
+
+	ctx := context.Background()
+	err := consumer.Start(ctx)
+	require.NoError(t, err)
+
+	// 首条消息触发 handler panic：消息级 recover 落日志后上抛，消费循环应经
+	// 自愈重启恢复并拉取次条（不再静默停摆）
+	start := time.Now()
+	for calls.Load() < 2 {
+		if time.Since(start) > 5*time.Second {
+			t.Fatalf("timeout waiting for loop recovery, calls: %d", calls.Load())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err = consumer.Shutdown(shutdownCtx)
+	assert.NoError(t, err)
+}
