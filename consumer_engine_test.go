@@ -19,8 +19,9 @@ import (
 
 // mockGetClient 支持顺序返回多条消息的 mock 客户端
 type mockGetClient struct {
-	results []mockGetResult
-	index   atomic.Int64
+	results  []mockGetResult
+	index    atomic.Int64
+	infinite *mockGetResult // 非空时 results 耗尽后持续返回该结果（持续供给）
 }
 
 type mockGetResult struct {
@@ -32,6 +33,9 @@ type mockGetResult struct {
 func (m *mockGetClient) Get(_ context.Context, _ string) (string, int64, error) {
 	idx := int(m.index.Add(1)) - 1
 	if idx >= len(m.results) {
+		if m.infinite != nil {
+			return m.infinite.data, m.infinite.pos, nil
+		}
 		return "", -1, nil // 队列为空
 	}
 	r := m.results[idx]
@@ -72,6 +76,254 @@ func TestNewConsumer(t *testing.T) {
 	)
 	assert.NotNil(t, consumer)
 	assert.Equal(t, uint(1), consumer.Count())
+}
+
+// TestRegisterInvalidArgsReturnsError 注册参数非法（空队列名/nil handler）
+// 应显式返回 error，而非仅记日志静默丢弃（对齐 IConsumeServer 契约与
+// kafka/redis 引擎先例：静默丢弃会让队列零消费者、消费静默停摆）。
+func TestRegisterInvalidArgsReturnsError(t *testing.T) {
+	client := &mockGetClient{}
+	handler := types.FuncHandler(func(ctx context.Context, msg types.Message) error {
+		return nil
+	})
+
+	t.Run("empty queue", func(t *testing.T) {
+		consumer := NewConsumer(WithHTTPSQSClient(client))
+		err := consumer.Register("", handler)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "queue")
+		assert.Equal(t, uint(0), consumer.Count())
+	})
+
+	t.Run("nil handler", func(t *testing.T) {
+		consumer := NewConsumer(WithHTTPSQSClient(client))
+		err := consumer.Register("q1", nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "handler")
+		assert.Equal(t, uint(0), consumer.Count())
+	})
+}
+
+// TestShutdownWaitsLoopThenFailedWithTimeout 停机权威序守护：
+// Cancel → 消费循环退净（WG.Wait）→ failedWrapper/queueWrappers 带超时排空
+// → strategy Close。现行序的 failedWrapper 等待先于循环退出——停机窗口内
+// 调度的末批失败回调无人等待（漏安置），且等待无 ctx 无超时（回调卡死时
+// 停机无限挂起）。
+func TestShutdownWaitsLoopThenFailedWithTimeout(t *testing.T) {
+	t.Run("failed callback drained before Shutdown returns", func(t *testing.T) {
+		client := &mockGetClient{results: []mockGetResult{
+			{data: "msg1", pos: 1},
+		}}
+
+		handlerEntered := make(chan struct{})
+		releaseHandler := make(chan struct{})
+		releaseFailed := make(chan struct{})
+		failedDone := make(chan time.Time, 1)
+
+		consumer := NewConsumer(
+			WithHTTPSQSClient(client),
+			WithConsumer("shutdown-order", types.FuncHandler(func(ctx context.Context, msg types.Message) error {
+				close(handlerEntered)
+				<-releaseHandler
+				return nil
+			})),
+			WithFailedHandler(func(ctx context.Context, msg types.Message, err error) {
+				<-releaseFailed
+				failedDone <- time.Now()
+			}),
+			WithEmptyQueueSleep(50*time.Millisecond),
+		)
+		eng := consumer.(*consumerEngine)
+
+		require.NoError(t, consumer.Start(context.Background()))
+		<-handlerEntered
+
+		shutdownReturned := make(chan time.Time, 1)
+		go func() {
+			_ = consumer.Shutdown(context.Background())
+			shutdownReturned <- time.Now()
+		}()
+
+		// 停机窗口内（消费循环未退净）调度末批失败回调。内核策略路径有停机
+		// 中断闸（ctx 取消后不安置），真实调度走不到这里，故经 wrapper 直投
+		// 模拟，守护引擎侧排空契约：现行序的 wrapper 等待先于循环退出，此时
+		// 早已空返回、无人再等这批回调
+		time.Sleep(200 * time.Millisecond)
+		eng.failedWrapper.Handle(context.Background(),
+			types.NewHttpsqSMessage("shutdown-order", []byte("msg1"), 1), errors.New("fail"))
+		close(releaseHandler)
+
+		// 给现行序留足「不等回调直接返回」的时间窗；权威序此时停在排空等待上
+		time.Sleep(500 * time.Millisecond)
+		close(releaseFailed)
+		failedDoneAt := <-failedDone
+
+		select {
+		case shutdownReturnedAt := <-shutdownReturned:
+			// 断言：停机窗口内调度的失败回调应先于 Shutdown 返回排空（漏末批即失败）
+			assert.True(t, failedDoneAt.Before(shutdownReturnedAt),
+				"停机应先等停机窗口内调度的失败回调排空再返回：回调完成 %v，Shutdown 返回 %v",
+				failedDoneAt, shutdownReturnedAt)
+		case <-time.After(5 * time.Second):
+			t.Fatal("Shutdown 未在超时内返回")
+		}
+	})
+
+	t.Run("bounded wait when failed callback hangs", func(t *testing.T) {
+		client := &mockGetClient{results: []mockGetResult{
+			{data: "msg1", pos: 1},
+		}}
+
+		failedStarted := make(chan struct{})
+		block := make(chan struct{}) // 永不关闭：模拟回调卡死
+
+		consumer := NewConsumer(
+			WithHTTPSQSClient(client),
+			WithConsumer("shutdown-hang", types.FuncHandler(func(ctx context.Context, msg types.Message) error {
+				return errors.New("fail")
+			})),
+			WithMaxRetry(0),
+			WithFailedHandler(func(ctx context.Context, msg types.Message, err error) {
+				close(failedStarted)
+				<-block
+			}),
+			WithEmptyQueueSleep(50*time.Millisecond),
+		)
+
+		require.NoError(t, consumer.Start(context.Background()))
+		select {
+		case <-failedStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("超时等待失败回调调度")
+		}
+
+		// 回调在途且卡死：Shutdown 应受 ctx 超时保护返回，而非无界等待
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- consumer.Shutdown(shutdownCtx)
+		}()
+		select {
+		case <-done:
+			// 有界返回，停机不挂死
+		case <-time.After(3 * time.Second):
+			t.Fatal("failedHandler 卡死时 Shutdown 无界挂起（failedWrapper 等待无 ctx 无超时）")
+		}
+	})
+}
+
+// TestShutdownWaitsLoopThenQueueFailedWithTimeout 停机权威序的队列级守护：
+// 全局 wrapper 路径已由 TestShutdownWaitsLoopThenFailedWithTimeout 守护，
+// 本用例对齐其形态但注入点走队列级 wrapper 路径（WithQueueFailedHandler →
+// createRegistration 独立 wrapper → Shutdown 同序排空 queueWrappers）——
+// 两条路径结构同型但互不相干，队列级路径此前无直接测试，回归不可察觉。
+func TestShutdownWaitsLoopThenQueueFailedWithTimeout(t *testing.T) {
+	t.Run("queue-level failed callback drained before Shutdown returns", func(t *testing.T) {
+		client := &mockGetClient{results: []mockGetResult{
+			{data: "msg1", pos: 1},
+		}}
+
+		handlerEntered := make(chan struct{})
+		releaseHandler := make(chan struct{})
+		releaseFailed := make(chan struct{})
+		failedDone := make(chan time.Time, 1)
+
+		consumer := NewConsumer(
+			WithHTTPSQSClient(client),
+			WithConsumer("shutdown-order-q", types.FuncHandler(func(ctx context.Context, msg types.Message) error {
+				close(handlerEntered)
+				<-releaseHandler
+				return nil
+			}), types.WithQueueFailedHandler(func(ctx context.Context, msg types.Message, err error) {
+				<-releaseFailed
+				failedDone <- time.Now()
+			})),
+			WithEmptyQueueSleep(50*time.Millisecond),
+		)
+		eng := consumer.(*consumerEngine)
+		require.Len(t, eng.queueWrappers, 1, "队列级 FailedFn 应创建独立 wrapper")
+
+		require.NoError(t, consumer.Start(context.Background()))
+		<-handlerEntered
+
+		shutdownReturned := make(chan time.Time, 1)
+		go func() {
+			_ = consumer.Shutdown(context.Background())
+			shutdownReturned <- time.Now()
+		}()
+
+		// 停机窗口内（消费循环未退净）经队列级 wrapper 生产调度入口直投末批
+		// 失败回调。内核策略路径有停机中断闸（ctx 取消后不安置），真实调度走
+		// 不到这里，故经 wrapper 直投模拟，守护引擎侧队列级排空契约：若停机
+		// 序漏等 queueWrappers，这批回调无人等待（漏安置）
+		time.Sleep(200 * time.Millisecond)
+		eng.queueWrappers[0].Handle(context.Background(),
+			types.NewHttpsqSMessage("shutdown-order-q", []byte("msg1"), 1), errors.New("fail"))
+		close(releaseHandler)
+
+		// 给「不等队列级回调直接返回」的错误序留足时间窗；权威序此时停在
+		// queueWrappers 排空等待上
+		time.Sleep(500 * time.Millisecond)
+		close(releaseFailed)
+		failedDoneAt := <-failedDone
+
+		select {
+		case shutdownReturnedAt := <-shutdownReturned:
+			// 断言：停机窗口内调度的队列级失败回调应先于 Shutdown 返回排空（漏末批即失败）
+			assert.True(t, failedDoneAt.Before(shutdownReturnedAt),
+				"停机应先等停机窗口内调度的队列级失败回调排空再返回：回调完成 %v，Shutdown 返回 %v",
+				failedDoneAt, shutdownReturnedAt)
+		case <-time.After(5 * time.Second):
+			t.Fatal("Shutdown 未在超时内返回")
+		}
+	})
+
+	t.Run("bounded wait when queue-level failed callback hangs", func(t *testing.T) {
+		client := &mockGetClient{results: []mockGetResult{
+			{data: "msg1", pos: 1},
+		}}
+
+		failedStarted := make(chan struct{})
+		block := make(chan struct{}) // 永不关闭：模拟队列级回调卡死
+
+		consumer := NewConsumer(
+			WithHTTPSQSClient(client),
+			WithConsumer("shutdown-hang-q", types.FuncHandler(func(ctx context.Context, msg types.Message) error {
+				return errors.New("fail")
+			}), types.WithQueueFailedHandler(func(ctx context.Context, msg types.Message, err error) {
+				close(failedStarted)
+				<-block
+			})),
+			WithMaxRetry(0),
+			WithEmptyQueueSleep(50*time.Millisecond),
+		)
+
+		require.NoError(t, consumer.Start(context.Background()))
+		// 走真实生产路径：消费期重试耗尽 → 队列级闭包路由到独立 wrapper 调度
+		// （顺带验证 createRegistration 的队列级接线确实接到该 wrapper）
+		select {
+		case <-failedStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("超时等待队列级失败回调调度")
+		}
+
+		// 队列级回调在途且卡死：Shutdown 应受 ctx 超时保护返回，而非无界等待
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- consumer.Shutdown(shutdownCtx)
+		}()
+		select {
+		case <-done:
+			// 有界返回，停机不挂死
+		case <-time.After(3 * time.Second):
+			t.Fatal("队列级 failedHandler 卡死时 Shutdown 无界挂起（queueWrappers 等待无 ctx 无超时）")
+		}
+	})
 }
 
 func TestConsumer_StartShutdown(t *testing.T) {
@@ -435,4 +687,32 @@ func TestConsumerHandlerPanicLoopRecovers(t *testing.T) {
 	defer cancel()
 	err = consumer.Shutdown(shutdownCtx)
 	assert.NoError(t, err)
+}
+
+// TestConsumerHandlerPanicLoopShutdownConcurrent 持续 panic 循环 + 停机：
+// 每次拉取都有消息、handler 恒 panic（消息级 recover 上抛、循环级自愈
+// 重启），随即 Shutdown（cancel-then-Wait）。全生命期计账下干净有界退出。
+func TestConsumerHandlerPanicLoopShutdownConcurrent(t *testing.T) {
+	var calls atomic.Int32
+	client := &mockGetClient{infinite: &mockGetResult{data: "msg", pos: 1}}
+
+	consumer := NewConsumer(WithHTTPSQSClient(client),
+		WithConsumer("panic-loop-queue", types.FuncHandler(func(context.Context, types.Message) error {
+			calls.Add(1)
+			panic("handler panic")
+		})),
+		WithEmptyQueueSleep(10*time.Millisecond),
+		WithMaxRetry(0),
+	)
+
+	require.NoError(t, consumer.Start(context.Background()))
+	require.Eventually(t, func() bool { return calls.Load() >= 3 }, 5*time.Second, 20*time.Millisecond)
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	require.NoError(t, consumer.Shutdown(shutdownCtx))
+
+	n := calls.Load()
+	time.Sleep(200 * time.Millisecond)
+	assert.LessOrEqual(t, calls.Load(), n+1, "停机后 handler 调用应有界（≤1）")
 }

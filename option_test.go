@@ -131,36 +131,28 @@ func TestConsumer_RegisterBeforeStart(t *testing.T) {
 func TestConsumer_RegisterEmptyQueueName(t *testing.T) {
 	client := &mockGetClient{}
 
-	var buf bytes.Buffer
-	logger := slog.New(slog.NewTextHandler(&buf, nil))
-
 	consumer := NewConsumer(
 		WithHTTPSQSClient(client),
-		WithConsumerLogger(logger),
 	)
 
-	// Register with empty queue name should log error
+	// Register with empty queue name should return error
 	err := consumer.Register("", types.FuncHandler(func(ctx context.Context, msg types.Message) error { return nil }))
-	assert.NoError(t, err) // Register returns no error for empty queue name (logs internally)
-	assert.Contains(t, buf.String(), "queue name must not be empty")
+	assert.Error(t, err) // 空队列名注册显式报错，不再静默丢弃
+	assert.Contains(t, err.Error(), "queue")
 	assert.Equal(t, uint(0), consumer.Count())
 }
 
 func TestConsumer_RegisterNilHandler(t *testing.T) {
 	client := &mockGetClient{}
 
-	var buf bytes.Buffer
-	logger := slog.New(slog.NewTextHandler(&buf, nil))
-
 	consumer := NewConsumer(
 		WithHTTPSQSClient(client),
-		WithConsumerLogger(logger),
 	)
 
-	// Register with nil handler should log error
+	// Register with nil handler should return error
 	err := consumer.Register("q1", nil)
-	assert.NoError(t, err) // Register returns no error for nil handler (logs internally)
-	assert.Contains(t, buf.String(), "handler must not be nil")
+	assert.Error(t, err) // nil handler 注册显式报错，不再静默丢弃
+	assert.Contains(t, err.Error(), "handler")
 	assert.Equal(t, uint(0), consumer.Count())
 }
 

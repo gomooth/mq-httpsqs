@@ -21,6 +21,11 @@ import (
 
 const maxConsumeErrors = 50
 
+// failedDrainTimeout 停机时失败回调排空的等待预算：等待发生在消费循环退净
+// 之后，正常在途回调毫秒级完成；预算只为兜住回调卡死——有界停机优先于
+// 完整排空，超时放行并落日志。
+const failedDrainTimeout = 10 * time.Second
+
 // queueConsumer 单个队列消费者
 type queueConsumer struct {
 	queueName string
@@ -50,8 +55,18 @@ func (w *failedHandlerWrapper) Handle(ctx context.Context, msg types.Message, er
 	}()
 }
 
-func (w *failedHandlerWrapper) Shutdown() {
-	w.wg.Wait()
+// Wait 等待在途回调排空（带超时预算：ctx 到期即放行返回，不停机挂死）。
+// 须在消费循环退净之后调用——循环未退时等待会先空返回，漏掉之后调度的末批。
+func (w *failedHandlerWrapper) Wait(ctx context.Context) {
+	done := make(chan struct{})
+	go func() {
+		w.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
 }
 
 // consumerEngine 消费者生命周期引擎（未导出）
@@ -93,9 +108,11 @@ func newConsumerEngine(cfg *consumerConfig) *consumerEngine {
 		failedWrapper: failedWrapper,
 	}
 
-	// 预注册配置中的消费者
+	// 预注册配置中的消费者（非法项记日志跳过，构造不因单项失败中断）
 	for _, reg := range cfg.consumers {
-		eng.createRegistration(reg.Queue, reg.Handler, reg.Opts)
+		if err := eng.createRegistration(reg.Queue, reg.Handler, reg.Opts); err != nil {
+			logger.Error("failed to create consumer registration", "queue", reg.Queue, "error", err)
+		}
 	}
 
 	return eng
@@ -115,8 +132,7 @@ func (e *consumerEngine) Register(queue string, handler types.IHandler, opts ...
 		return xerror.NewXCode(mq.ErrMQConsume, "httpsqs does not support WithGroup option")
 	}
 
-	e.createRegistration(queue, handler, cfg.QueueOpts)
-	return nil
+	return e.createRegistration(queue, handler, cfg.QueueOpts)
 }
 
 func (e *consumerEngine) Count() uint {
@@ -125,14 +141,12 @@ func (e *consumerEngine) Count() uint {
 	return uint(len(e.registrations))
 }
 
-func (e *consumerEngine) createRegistration(queueName string, handler types.IHandler, opts []types.QueueOption) {
+func (e *consumerEngine) createRegistration(queueName string, handler types.IHandler, opts []types.QueueOption) error {
 	if len(queueName) == 0 {
-		e.Logger.Error("queue name must not be empty")
-		return
+		return xerror.NewXCode(mq.ErrMQConsume, "queue 不能为空")
 	}
 	if handler == nil {
-		e.Logger.Error("handler must not be nil", "queue", queueName)
-		return
+		return xerror.NewXCode(mq.ErrMQConsume, "handler 不能为 nil")
 	}
 
 	// 解析队列级别配置
@@ -221,6 +235,7 @@ func (e *consumerEngine) createRegistration(queueName string, handler types.IHan
 		client:    client,
 		strategy:  strategy,
 	})
+	return nil
 }
 
 func (e *consumerEngine) Start(ctx context.Context) error {
@@ -271,18 +286,37 @@ func (e *consumerEngine) Shutdown(ctx context.Context) error {
 		return nil
 	}
 
+	// 权威停机序：Cancel → WG.Wait（消费循环退净）→ 失败回调带超时排空 →
+	// strategy Close。回调等待必须排在循环退净之后：先等会在计数为零时空
+	// 返回，漏掉停机窗口内调度的末批安置；带超时兜底回调卡死拖死停机。
 	// 1. 取消 context，停止消费循环
 	if e.CancelFunc != nil {
 		e.CancelFunc()
 	}
 
-	// 2. 等待进行中的失败回调完成（消费循环已停止，不会再有新的调度）
-	e.failedWrapper.Shutdown()
-	for _, qw := range e.queueWrappers {
-		qw.Shutdown()
+	// 2. 等消费循环退净（含在途 handler 执行与其失败回调的调度）
+	done := make(chan struct{})
+	go func() {
+		e.WG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
 	}
 
-	// 3. 关闭 requeueRetryStrategy 的 AttemptTracker
+	// 3. 等在途失败回调排空（带超时；队列级 wrapper 同序收口）
+	waitCtx, cancelWait := context.WithTimeout(ctx, failedDrainTimeout)
+	defer cancelWait()
+	e.failedWrapper.Wait(waitCtx)
+	for _, qw := range e.queueWrappers {
+		qw.Wait(waitCtx)
+	}
+	if err := waitCtx.Err(); err != nil {
+		e.Logger.Warn("shutdown: 在途失败回调未在等待预算内排空", "error", err)
+	}
+
+	// 4. 关闭 requeueRetryStrategy 的 AttemptTracker
 	e.regMu.Lock()
 	regs := make([]queueConsumer, len(e.registrations))
 	copy(regs, e.registrations)
@@ -291,17 +325,6 @@ func (e *consumerEngine) Shutdown(ctx context.Context) error {
 		if closer, ok := reg.strategy.(interface{ Close() }); ok {
 			closer.Close()
 		}
-	}
-
-	done := make(chan struct{})
-	go func() {
-		e.WG.Wait()
-		close(done)
-	}()
-
-	select {
-	case <-done:
-	case <-ctx.Done():
 	}
 
 	e.State.Store(engine.Closed)

@@ -1,8 +1,7 @@
-# mq/httpsqs — HTTPSQS 队列消费者
+# mq-httpsqs — HTTPSQS 队列驱动（消费者 + 生产者）
 
-基于 HTTPSQS 协议实现的队列消费者，通过 HTTP API 与 HTTPSQS 服务交互。实现 `app.IApp` 接口，可通过 `app.Manager` 统一管理生命周期。
+基于 HTTPSQS 协议实现的 MQ 驱动仓（`github.com/gomooth/mq` 契约的消费与生产实现），通过 HTTP API 与 HTTPSQS 服务交互。
 
-> **注意**：本模块仅提供消费者，不提供生产者。生产消息请直接使用 `gomooth/httpsqs` 客户端。
 
 ## 特性
 
@@ -10,7 +9,7 @@
 - **双模式重试**：同步阻塞重试 / 再入队重试
 - **Per-Queue 配置**：支持每个队列独立覆盖全局配置（客户端、重试次数、退避策略等）
 - **死信处理**：重试耗尽后支持自定义死信处理器
-- **优雅关闭**：失败处理器支持优雅关闭，不丢消息
+- **优雅关闭**：停机先退净消费循环，再带超时排空在途失败回调
 - **指标集成**：内置 OpenTelemetry 指标（消费/重试/死信计数）
 
 ---
@@ -18,7 +17,7 @@
 ## 快速开始
 
 ```go
-client := httpsqs.NewClient("http://localhost:1218")
+client := httpsqs.NewClient(&httpsqs.Config{Addr: "http://localhost:1218"})
 
 consumer := httpsqs.NewConsumer(
     httpsqs.WithHTTPSQSClient(client),
@@ -30,6 +29,18 @@ mgr := app.NewManager()
 mgr.Register(consumer)
 mgr.MustRun(context.Background())
 ```
+
+---
+
+## 投递语义
+
+**at-most-once（至多一次）**：HTTPSQS 的 `Get` 是破坏性读——消息一旦取出即从服务端队列移除，本驱动不落任何备份（无备份协议）。因此：
+
+- 消息取出后、handler 处理完成前，进程崩溃或被强杀，该消息**永久丢失**（崩溃窗口丢消息）；
+- 消费重试（同步重试 / 再入队重试）只覆盖「handler 返回错误」的路径，覆盖不了进程级崩溃；停机中断（停机时处理中消息失败）也不会安置——内核不安置、引擎无备份，消息同样丢失；
+- 优雅停机（`Shutdown`）按「取消 → 等消费循环退净 → 带超时排空在途失败回调」收口，尽力避免正常停机窗口丢安置，但这不改变崩溃场景下的至多一次语义。
+
+对消息丢失零容忍的业务，请选用带确认或备份协议的驱动（如 redis），或在业务侧自行持久化。
 
 ---
 
@@ -74,9 +85,10 @@ consumer.Register("orders", orderHandler)
 ### IHandler 接口
 
 ```go
-type IHandler interface {
-    Handle(ctx context.Context, queue string, data string, pos int64) error
-}
+// 统一使用 github.com/gomooth/mq 的 IHandler（引擎无关）：
+// Handle(ctx context.Context, msg mq.Message) error
+// 可选死信接口：OnDeadLetter(ctx context.Context, msg mq.Message, err error) error
+// mq.Message 携带 Queue/Data 与引擎专属访问器（msg.HttpsqSPosition()）
 ```
 
 注意参数与 Redis/Kafka 的区别：
@@ -99,11 +111,11 @@ handler := httpsqs.FuncHandler(func(ctx context.Context, queue string, data stri
 ```go
 type OrderHandler struct{}
 
-func (h *OrderHandler) Handle(ctx context.Context, queue string, data string, pos int64) error {
+func (h *OrderHandler) Handle(ctx context.Context, msg mq.Message) error {
     return errors.New("处理失败")
 }
 
-func (h *OrderHandler) OnDeadLetter(ctx context.Context, queue string, data string, pos int64, lastErr error) error {
+func (h *OrderHandler) OnDeadLetter(ctx context.Context, msg mq.Message, lastErr error) error {
     // 写入死信表、发送告警等
     return nil
 }
@@ -124,7 +136,7 @@ consumer := httpsqs.NewConsumer(
 
     // notifications 队列：使用独立客户端 + 更多重试
     httpsqs.WithConsumer("notifications", notifyHandler,
-        httpsqs.WithQueueHTTPSQSClient(notifyClient),
+        mq.WithQueueClient(notifyClient),
         httpsqs.WithQueueMaxRetry(10),
     ),
 
@@ -140,7 +152,7 @@ consumer := httpsqs.NewConsumer(
 
 | 选项 | 说明 |
 |------|------|
-| `WithQueueHTTPSQSClient(client)` | 独立 HTTPSQS 客户端 |
+| `mq.WithQueueClient(client)`（内核 RegisterOption） | 队列级独立 HTTPSQS 客户端 |
 | `WithQueueMaxRetry(n)` | 最大重试次数 |
 | `WithQueueBackoff(b)` | 退避策略 |
 | `WithQueueRetryMode(mode)` | 重试模式 |
@@ -194,7 +206,7 @@ consumer := httpsqs.NewConsumer(
 Consumer 实现 `app.IApp` + `app.HealthChecker`，推荐通过 `app.Manager` 统一管理：
 
 ```go
-client := httpsqs.NewClient("http://localhost:1218")
+client := httpsqs.NewClient(&httpsqs.Config{Addr: "http://localhost:1218"})
 consumer := httpsqs.NewConsumer(
     httpsqs.WithHTTPSQSClient(client),
     httpsqs.WithConsumer("orders", orderHandler),
@@ -217,6 +229,6 @@ Manager 负责：
 
 | 指标名 | 类型 | 说明 |
 |--------|------|------|
-| `httpsqs.consumer.messages` | Int64Counter | 成功消费消息数 |
+| `httpsqs.consumer.messages{topic,group,outcome=success\|error}` | Int64Counter | 消费计数（成功/失败双态） |
 | `httpsqs.consumer.retries` | Int64Counter | 重试次数 |
 | `httpsqs.consumer.dead_letters` | Int64Counter | 死信消息数 |
